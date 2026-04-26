@@ -1,7 +1,6 @@
-There’s an obfuscated Python function stored as a single-line blob in `/app/func.serialized`. Please reverse-engineer its behavior and write a standalone Python module at `/app/decompiled.py` that defines **two** functions:
+We have five old serialized CPython 3.12 functions in `/app/func.serialized`, `/app/func2.serialized`, `/app/func3.serialized`, `/app/func4.serialized`, and `/app/func5.serialized`. 
+Please recover what they do and replace them with a clean source implementation in `/app/decompiled.py`.
 
-- `func(s: str) -> str`
-- `func2(s: str) -> str`
-- `func3(s: str) -> str`
-
-All functions in `/app/decompiled.py` should behave exactly like their corresponding hidden functions for any valid input string, use only the Python standard library, and be deterministic and pure: no file, network, or process access while importing the module or calling `func` / `func2` / `func3`. Do not read `/app/func.serialized` at runtime, embed the serialized payload or an equivalent encoded blob, or decode/load Python bytecode from your final module. In particular, `/app/decompiled.py` must not import `base64`, `zlib`, `marshal`, `types`, `dis`, or `inspect`, and must not call `exec`, `eval`, or `compile`.
+That file should expose `func`, `func2`, `func3`, `func4`, and `func5`. 
+Each one takes a single `str` and returns the same `str` as the matching serialized function. 
+The final module needs to be normal standalone Python: no reading those serialized files, no embedded payload blob, no dynamic imports, no bytecode loading, and no `exec`/`eval` style code execution when the module is imported or the functions are called.

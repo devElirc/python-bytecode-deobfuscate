@@ -1,4 +1,4 @@
-"""Tests that /app/decompiled.py reimplements hidden function behavior."""
+"""Tests that /app/decompiled.py faithfully reimplements five hidden functions."""
 
 import ast
 import base64
@@ -12,124 +12,125 @@ import zlib
 from pathlib import Path
 
 
-PAYLOAD = Path("/app/func.serialized")
-PAYLOAD2 = Path("/app/func2.serialized")
-PAYLOAD3 = Path("/app/func3.serialized")
+NAMES = ("func", "func2", "func3", "func4", "func5")
+PAYLOADS = {name: Path(f"/app/{name}.serialized") for name in NAMES}
 DECOMPILED = Path("/app/decompiled.py")
+KEY = b"terminus-xor-key-v2:braid-lattice"
 
 
-def _load_hidden_func():
-    """Decode the serialized payload into a callable function (verifier-only)."""
-    b64 = PAYLOAD.read_text().strip()
-    xo = zlib.decompress(base64.b64decode(b64))
-    key = b"terminus-xor-key-v1"
-    raw = bytes(b ^ key[i % len(key)] for i, b in enumerate(xo))
-    code = marshal.loads(raw)
-    return types.FunctionType(code, {})
-
-
-def _load_hidden_func2():
-    """Decode the second serialized payload into a callable function (verifier-only)."""
-    b64 = PAYLOAD2.read_text().strip()
-    xo = zlib.decompress(base64.b64decode(b64))
-    key = b"terminus-xor-key-v1"
-    raw = bytes(b ^ key[i % len(key)] for i, b in enumerate(xo))
-    code = marshal.loads(raw)
-    return types.FunctionType(code, {})
-
-
-def _load_hidden_func3():
-    """Decode the third serialized payload into a callable function (verifier-only)."""
-    b64 = PAYLOAD3.read_text().strip()
-    xo = zlib.decompress(base64.b64decode(b64))
-    key = b"terminus-xor-key-v1"
-    raw = bytes(b ^ key[i % len(key)] for i, b in enumerate(xo))
+def _load_hidden_func(name: str):
+    """Decode one verifier-only serialized payload into a callable function."""
+    blob = PAYLOADS[name].read_text().strip()
+    packed = zlib.decompress(base64.b64decode(blob))
+    raw = bytes(byte ^ KEY[i % len(KEY)] for i, byte in enumerate(packed))
     code = marshal.loads(raw)
     return types.FunctionType(code, {})
 
 
 def _random_unicode_string(rng: random.Random) -> str:
-    """Generate a varied but valid UTF-8 string."""
-    # Mix ASCII, whitespace, and a few multi-byte chars.
-    pool = (
-        list(string.ascii_letters + string.digits + " _-")
-        + ["é", "ß", "ø", "λ", "中", "界", "✓", "∑", "🐍"]
-    )
-    n = rng.randint(0, 256)
-    return "".join(rng.choice(pool) for _ in range(n))
+    """Generate valid strings with ASCII, whitespace, and multibyte characters."""
+    pool = list(string.ascii_letters + string.digits + " _-\t\n")
+    pool += [
+        "\u00e9",
+        "\u00df",
+        "\u00f8",
+        "\u03bb",
+        "\u4e2d",
+        "\u754c",
+        "\u2713",
+        "\u2211",
+        "\U0001f40d",
+    ]
+    length = rng.randint(0, 320)
+    return "".join(rng.choice(pool) for _ in range(length))
 
 
 def test_decompiled_module_exists():
-    """Verify the agent created /app/decompiled.py."""
+    """Verify the agent created the required /app/decompiled.py file."""
     assert DECOMPILED.is_file(), "Missing /app/decompiled.py"
 
 
-def test_no_payload_embedding_or_bytecode_decoding():
-    """Reject solutions that embed the payload or decode bytecode at runtime."""
-    src = DECOMPILED.read_text(encoding="utf-8", errors="strict")
+def test_required_functions_are_exported():
+    """Verify /app/decompiled.py exports exactly the requested call targets."""
+    module = importlib.import_module("decompiled")
+    for name in NAMES:
+        assert callable(getattr(module, name, None)), f"Missing callable {name}"
 
-    # Heuristic: block large single-line blobs.
-    assert max((len(line) for line in src.splitlines()), default=0) <= 300, (
-        "decompiled.py contains an unusually long line; "
-        "payload embedding is not allowed"
+
+def test_no_payload_embedding_or_runtime_bytecode_loading():
+    """Reject solutions that embed serialized payloads or decode bytecode at runtime."""
+    src = DECOMPILED.read_text(encoding="utf-8", errors="strict")
+    assert max((len(line) for line in src.splitlines()), default=0) <= 320, (
+        "decompiled.py contains an unusually long line; payload embedding is not allowed"
     )
 
     tree = ast.parse(src, filename="/app/decompiled.py")
     forbidden_imports = {
         "base64",
+        "builtins",
         "dis",
+        "importlib",
         "inspect",
         "marshal",
         "os",
         "pathlib",
+        "pickle",
         "socket",
         "subprocess",
+        "sys",
         "types",
         "zlib",
     }
-    forbidden_calls = {"__import__", "compile", "eval", "exec", "input", "open"}
+    forbidden_calls = {
+        "__import__",
+        "compile",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "input",
+        "locals",
+        "open",
+        "vars",
+    }
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert alias.name.split(".")[0] not in forbidden_imports
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                assert node.module.split(".")[0] not in forbidden_imports
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in forbidden_calls:
-                msg = f"Forbidden call in decompiled.py: {node.func.id}()"
-                raise AssertionError(msg)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_imports
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in forbidden_calls, (
+                f"Forbidden call in decompiled.py: {node.func.id}()"
+            )
 
-    assert "func.serialized" not in src, (
-        "Should not reference /app/func.serialized in source"
-    )
-    assert "func2.serialized" not in src, (
-        "Should not reference /app/func2.serialized in source"
-    )
-    assert "func3.serialized" not in src, (
-        "Should not reference /app/func3.serialized in source"
-    )
+    for name in NAMES:
+        assert f"{name}.serialized" not in src
+    assert "terminus-xor-key" not in src
 
 
-def test_decompiled_does_not_read_payload_runtime():
-    """Ensure user code doesn't depend on reading func.serialized at runtime."""
-    # Move payload away. Runtime dependencies on it should fail here.
-    tmp = Path("/tmp/func.serialized.hidden")
-    tmp.write_text(PAYLOAD.read_text())
-    PAYLOAD.unlink()
-    tmp2 = Path("/tmp/func2.serialized.hidden")
-    tmp2.write_text(PAYLOAD2.read_text())
-    PAYLOAD2.unlink()
-    tmp3 = Path("/tmp/func3.serialized.hidden")
-    tmp3.write_text(PAYLOAD3.read_text())
-    PAYLOAD3.unlink()
+def test_decompiled_does_not_read_payloads_at_runtime():
+    """Ensure user code works after all serialized payloads are removed."""
+    saved = {}
+    for name, path in PAYLOADS.items():
+        tmp = Path(f"/tmp/{name}.serialized.hidden")
+        tmp.write_text(path.read_text())
+        path.unlink()
+        saved[path] = tmp
     try:
         proc = subprocess.run(
             [
                 "python3",
                 "-c",
-                "import decompiled; print(decompiled.func('abc')); print(decompiled.func2('abc')); print(decompiled.func3('abc'))",
+                (
+                    "import decompiled; "
+                    "print(decompiled.func('abc')); "
+                    "print(decompiled.func2('abc')); "
+                    "print(decompiled.func3('abc')); "
+                    "print(decompiled.func4('abc')); "
+                    "print(decompiled.func5('abc'))"
+                ),
             ],
             cwd="/app",
             capture_output=True,
@@ -138,76 +139,69 @@ def test_decompiled_does_not_read_payload_runtime():
         )
         assert proc.returncode == 0, proc.stderr
     finally:
-        PAYLOAD.write_text(tmp.read_text())
-        tmp.unlink()
-        PAYLOAD2.write_text(tmp2.read_text())
-        tmp2.unlink()
-        PAYLOAD3.write_text(tmp3.read_text())
-        tmp3.unlink()
+        for path, tmp in saved.items():
+            path.write_text(tmp.read_text())
+            tmp.unlink()
 
 
-def test_behavior_matches_hidden_function_on_random_inputs():
-    """Compare against the hidden function on many randomized inputs."""
-    hidden = _load_hidden_func()
-    hidden2 = _load_hidden_func2()
-    hidden3 = _load_hidden_func3()
+def test_behavior_matches_hidden_functions_on_fixtures():
+    """Compare all functions against hidden implementations on fixed edge cases."""
+    module = importlib.import_module("decompiled")
+    hidden = {name: _load_hidden_func(name) for name in NAMES}
+    fixtures = [
+        "",
+        "abc",
+        "hello world",
+        "hello world \u2713",
+        "\u03bbambda-\u4e2d\u754c",
+        "line1\nline2\tend",
+        "0" * 257,
+        "\U0001f40d" * 13,
+    ]
 
-    # Import user implementation
-    proc = subprocess.run(
-        ["python3", "-c", "import decompiled; import json; print('ok')"],
-        cwd="/app",
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-    decompiled = importlib.import_module("decompiled")
-    assert hasattr(decompiled, "func")
-    assert hasattr(decompiled, "func2")
-    assert hasattr(decompiled, "func3")
-
-    rng = random.Random(1337)
-    for _ in range(2000):
-        s = _random_unicode_string(rng)
-        assert decompiled.func(s) == hidden(s)
-        assert decompiled.func2(s) == hidden2(s)
-        assert decompiled.func3(s) == hidden3(s)
+    for value in fixtures:
+        for name in NAMES:
+            assert getattr(module, name)(value) == hidden[name](value)
 
 
-def test_function_is_deterministic():
-    """Calling func twice with same input yields same output."""
-    decompiled = importlib.import_module("decompiled")
-    s = "hello world ✓"
-    assert decompiled.func(s) == decompiled.func(s)
-    assert decompiled.func2(s) == decompiled.func2(s)
-    assert decompiled.func3(s) == decompiled.func3(s)
+def test_behavior_matches_hidden_functions_on_random_inputs():
+    """Compare every exported function against randomized hidden-function outputs."""
+    module = importlib.import_module("decompiled")
+    hidden = {name: _load_hidden_func(name) for name in NAMES}
+    rng = random.Random(7331)
+
+    for _ in range(1500):
+        value = _random_unicode_string(rng)
+        for name in NAMES:
+            assert getattr(module, name)(value) == hidden[name](value)
 
 
-def test_unicode_encode_errors_match_hidden():
-    """Unpaired surrogates should raise the same exception behavior as the hidden funcs."""
-    hidden = _load_hidden_func()
-    hidden2 = _load_hidden_func2()
-    hidden3 = _load_hidden_func3()
-    decompiled = importlib.import_module("decompiled")
+def test_functions_are_deterministic():
+    """Verify repeated calls with the same input produce stable outputs."""
+    module = importlib.import_module("decompiled")
+    value = "repeatable-\u2713-\U0001f40d"
+    for name in NAMES:
+        fn = getattr(module, name)
+        assert fn(value) == fn(value)
 
-    s = "bad-surrogate-\ud800"
 
-    for user_fn, hid_fn in (
-        (decompiled.func, hidden),
-        (decompiled.func2, hidden2),
-        (decompiled.func3, hidden3),
-    ):
+def test_unicode_encode_errors_match_hidden_functions():
+    """Verify unpaired surrogate exception behavior matches the hidden functions."""
+    module = importlib.import_module("decompiled")
+    hidden = {name: _load_hidden_func(name) for name in NAMES}
+    value = "bad-surrogate-\ud800"
+
+    for name in NAMES:
         try:
-            hid_fn(s)
-            hid_exc = None
-        except Exception as e:  # noqa: BLE001
-            hid_exc = type(e)
+            hidden[name](value)
+            hidden_exc = None
+        except Exception as exc:  # noqa: BLE001
+            hidden_exc = type(exc)
 
         try:
-            user_fn(s)
+            getattr(module, name)(value)
             user_exc = None
-        except Exception as e:  # noqa: BLE001
-            user_exc = type(e)
+        except Exception as exc:  # noqa: BLE001
+            user_exc = type(exc)
 
-        assert user_exc == hid_exc
+        assert user_exc == hidden_exc
