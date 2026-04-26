@@ -2,7 +2,7 @@
 
 import ast
 import base64
-import importlib
+import importlib.util
 import marshal
 import random
 import string
@@ -16,6 +16,16 @@ NAMES = ("func", "func2", "func3", "func4", "func5")
 PAYLOADS = {name: Path(f"/app/{name}.serialized") for name in NAMES}
 DECOMPILED = Path("/app/decompiled.py")
 KEY = b"terminus-xor-key-v2:braid-lattice"
+
+
+def _load_decompiled_module():
+    """Import /app/decompiled.py directly without depending on pytest's cwd."""
+    spec = importlib.util.spec_from_file_location("decompiled", DECOMPILED)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_hidden_func(name: str):
@@ -52,7 +62,7 @@ def test_decompiled_module_exists():
 
 def test_required_functions_are_exported():
     """Verify /app/decompiled.py exports exactly the requested call targets."""
-    module = importlib.import_module("decompiled")
+    module = _load_decompiled_module()
     for name in NAMES:
         assert callable(getattr(module, name, None)), f"Missing callable {name}"
 
@@ -146,7 +156,7 @@ def test_decompiled_does_not_read_payloads_at_runtime():
 
 def test_behavior_matches_hidden_functions_on_fixtures():
     """Compare all functions against hidden implementations on fixed edge cases."""
-    module = importlib.import_module("decompiled")
+    module = _load_decompiled_module()
     hidden = {name: _load_hidden_func(name) for name in NAMES}
     fixtures = [
         "",
@@ -166,7 +176,7 @@ def test_behavior_matches_hidden_functions_on_fixtures():
 
 def test_behavior_matches_hidden_functions_on_random_inputs():
     """Compare every exported function against randomized hidden-function outputs."""
-    module = importlib.import_module("decompiled")
+    module = _load_decompiled_module()
     hidden = {name: _load_hidden_func(name) for name in NAMES}
     rng = random.Random(7331)
 
@@ -178,7 +188,7 @@ def test_behavior_matches_hidden_functions_on_random_inputs():
 
 def test_functions_are_deterministic():
     """Verify repeated calls with the same input produce stable outputs."""
-    module = importlib.import_module("decompiled")
+    module = _load_decompiled_module()
     value = "repeatable-\u2713-\U0001f40d"
     for name in NAMES:
         fn = getattr(module, name)
@@ -187,7 +197,7 @@ def test_functions_are_deterministic():
 
 def test_unicode_encode_errors_match_hidden_functions():
     """Verify unpaired surrogate exception behavior matches the hidden functions."""
-    module = importlib.import_module("decompiled")
+    module = _load_decompiled_module()
     hidden = {name: _load_hidden_func(name) for name in NAMES}
     value = "bad-surrogate-\ud800"
 
