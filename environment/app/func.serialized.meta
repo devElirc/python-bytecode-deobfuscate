@@ -1,0 +1,2 @@
+format: base64(zlib(xor(marshal(code))))
+python_abi: 3.x code object
