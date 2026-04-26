@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import json
 import importlib.util
 import marshal
 import random
@@ -19,6 +20,8 @@ KEY = b"terminus-xor-key-v2:braid-lattice"
 
 # No hand-written solution should need large binary blobs or code-object field access.
 _MAX_BYTES_LITERAL_LEN = 64
+# Reject `bytes([...])` / `bytearray([...])` with long literal lists (bytecode smuggling).
+_MAX_BYTES_FACTORY_LITERAL_ELEMS = 96
 
 _CODE_OBJECT_FIELD_ATTRS = frozenset(
     {
@@ -45,6 +48,22 @@ _CODE_OBJECT_FIELD_ATTRS = frozenset(
     }
 )
 _FORBIDDEN_CODE_LIKE_ATTRS = frozenset({"__code__", "func_code", "f_code"})
+_FORBIDDEN_CODE_FACTORY_ATTRS = frozenset({"FunctionType", "CodeType"})
+_FORBIDDEN_DUNDER_NAMES = frozenset({"__builtins__", "__builtin__"})
+# Bare references to dynamic-execution helpers (blocks `[eval][0](...)`, curried `(lambda: eval)()('x')`, …).
+_FORBIDDEN_BARE_NAME_IDS = frozenset({"eval", "exec", "compile", "__import__"})
+# Attribute hooks commonly used to reach `object` subclasses / globals without `getattr`.
+_FORBIDDEN_OBJ_INTROSPECT_ATTRS = frozenset(
+    {
+        "__subclasses__",
+        "__mro__",
+        "__globals__",
+        "__reduce__",
+        "__reduce_ex__",
+        "gi_code",
+        "gi_frame",
+    }
+)
 
 
 def _load_decompiled_module():
@@ -115,6 +134,8 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
         "inspect",
         "io",
         "marshal",
+        "operator",
+        "code",
         "os",
         "pathlib",
         "pickle",
@@ -132,9 +153,12 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
         "exec",
         "getattr",
         "globals",
+        "hasattr",
         "input",
         "locals",
         "open",
+        "setattr",
+        "delattr",
         "vars",
     }
     # Also block attribute-style calls like bytes.fromhex(...) that evade ast.Name checks.
@@ -146,18 +170,89 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
                 assert alias.name.split(".")[0] not in forbidden_imports
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden_imports
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_BARE_NAME_IDS:
+            raise AssertionError(
+                "decompiled.py must not reference eval/exec/compile/__import__ by name "
+                f"(found {node.id!r})"
+            )
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_DUNDER_NAMES:
+            raise AssertionError(
+                "decompiled.py must not reference __builtins__ / __builtin__ "
+                f"(found bare name {node.id!r})"
+            )
+        elif isinstance(node, ast.Subscript):
+            if isinstance(node.value, ast.Name) and node.value.id in _FORBIDDEN_DUNDER_NAMES:
+                raise AssertionError(
+                    "decompiled.py must not subscript __builtins__ / __builtin__ "
+                    "(dynamic lookup of callables is not allowed)"
+                )
         elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
             assert len(node.value) <= _MAX_BYTES_LITERAL_LEN, (
                 "decompiled.py embeds an oversized bytes literal; "
                 "paste-the-bytecode style solutions are not allowed"
             )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in _FORBIDDEN_BARE_NAME_IDS:
+                raise AssertionError(
+                    "decompiled.py must not define a function named "
+                    f"{node.name!r} (dynamic execution escape hatch)"
+                )
+        elif isinstance(node, ast.ClassDef):
+            if node.name in _FORBIDDEN_BARE_NAME_IDS:
+                raise AssertionError(
+                    "decompiled.py must not define a class named "
+                    f"{node.name!r} (dynamic execution escape hatch)"
+                )
+        elif isinstance(node, ast.arg):
+            if node.arg in _FORBIDDEN_BARE_NAME_IDS | _FORBIDDEN_DUNDER_NAMES:
+                raise AssertionError(
+                    "decompiled.py must not use a forbidden parameter name "
+                    f"{node.arg!r}"
+                )
         elif isinstance(node, ast.Attribute) and isinstance(node.attr, str):
-            if node.attr in _CODE_OBJECT_FIELD_ATTRS or node.attr in _FORBIDDEN_CODE_LIKE_ATTRS:
+            if isinstance(node.value, ast.Name) and node.value.id in _FORBIDDEN_DUNDER_NAMES:
+                raise AssertionError(
+                    "decompiled.py must not use attribute access on "
+                    "__builtins__ / __builtin__ (covers __getitem__ and similar)"
+                )
+            if node.attr in _FORBIDDEN_OBJ_INTROSPECT_ATTRS:
+                raise AssertionError(
+                    "decompiled.py must not use object-introspection attributes "
+                    f"such as {node.attr!r} (common gadget chain for code execution)"
+                )
+            if (
+                node.attr in _CODE_OBJECT_FIELD_ATTRS
+                or node.attr in _FORBIDDEN_CODE_LIKE_ATTRS
+                or node.attr in _FORBIDDEN_CODE_FACTORY_ATTRS
+            ):
                 raise AssertionError(
                     "decompiled.py must not introspect or rebuild code objects "
                     f"(forbidden attribute access: {node.attr!r})"
                 )
         elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Subscript):
+                raise AssertionError(
+                    "decompiled.py must not use subscript-based dynamic calls "
+                    "(e.g. mapping[key](...)); call only statically named functions"
+                )
+            if isinstance(node.func, ast.Name) and node.func.id in (
+                "bytes",
+                "bytearray",
+            ):
+                if node.args:
+                    a0 = node.args[0]
+                    if isinstance(a0, (ast.ListComp, ast.GeneratorExp)):
+                        raise AssertionError(
+                            f"decompiled.py must not call {node.func.id}(<comprehension>); "
+                            "that pattern can smuggle bytecode without a long literal list"
+                        )
+                    if isinstance(a0, (ast.List, ast.Tuple)):
+                        if len(a0.elts) > _MAX_BYTES_FACTORY_LITERAL_ELEMS:
+                            raise AssertionError(
+                                "decompiled.py must not build long byte vectors via "
+                                f"{node.func.id}([...]) / {node.func.id}((...),); "
+                                "embed bytecode constants another way"
+                            )
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in forbidden_calls, (
                     f"Forbidden call in decompiled.py: {node.func.id}()"
@@ -172,9 +267,18 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
     assert "terminus-xor-key" not in src
 
 
+# Multiple probes so a solution cannot hard-code only ``'abc'`` while still reloading payloads.
+_PAYLOAD_REMOVAL_PROBES = ("abc", "", "probe-\u2713-\U0001f40d")
+
+
 def test_decompiled_does_not_read_payloads_at_runtime():
-    """Ensure user code works after all serialized payloads are removed."""
-    saved = {}
+    """After payloads are gone, outputs must still match the hidden implementations."""
+    hidden = {name: _load_hidden_func(name) for name in NAMES}
+    expected = {
+        probe: [hidden[name](probe) for name in NAMES] for probe in _PAYLOAD_REMOVAL_PROBES
+    }
+
+    saved: dict[Path, Path] = {}
     for name, path in PAYLOADS.items():
         tmp = Path(f"/tmp/{name}.serialized.hidden")
         tmp.write_text(path.read_text())
@@ -186,12 +290,12 @@ def test_decompiled_does_not_read_payloads_at_runtime():
                 "python3",
                 "-c",
                 (
-                    "import decompiled; "
-                    "print(decompiled.func('abc')); "
-                    "print(decompiled.func2('abc')); "
-                    "print(decompiled.func3('abc')); "
-                    "print(decompiled.func4('abc')); "
-                    "print(decompiled.func5('abc'))"
+                    "import json\n"
+                    "import decompiled\n"
+                    "probes = ['abc', '', 'probe-\\u2713-\\U0001f40d']\n"
+                    "out = {p: [decompiled.func(p), decompiled.func2(p), decompiled.func3(p), "
+                    "decompiled.func4(p), decompiled.func5(p)] for p in probes}\n"
+                    "print(json.dumps(out, ensure_ascii=False, sort_keys=True))\n"
                 ),
             ],
             cwd="/app",
@@ -199,7 +303,24 @@ def test_decompiled_does_not_read_payloads_at_runtime():
             text=True,
             timeout=30,
         )
-        assert proc.returncode == 0, proc.stderr
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstderr={proc.stderr}\n"
+            f"stdout={proc.stdout!r}"
+        )
+        raw_out = proc.stdout.strip()
+        assert raw_out, "subprocess produced empty stdout"
+        assert "\n" not in raw_out, (
+            "subprocess must print a single JSON line (no debug prints to stdout)"
+        )
+        got = json.loads(raw_out)
+        assert got == expected, (
+            "decompiled.py disagreed with hidden functions after payloads were removed: "
+            f"got {got!r} expected {expected!r}"
+        )
+        for probe, row in got.items():
+            assert all(isinstance(x, str) for x in row), (
+                f"each function must return str for probe {probe!r} after payloads removed"
+            )
     finally:
         for path, tmp in saved.items():
             path.write_text(tmp.read_text())
