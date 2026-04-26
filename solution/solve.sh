@@ -3,29 +3,6 @@ set -euo pipefail
 
 cd /app
 
-python3 - <<'PY'
-import base64
-import dis
-import marshal
-import types
-import zlib
-from pathlib import Path
-
-key = b"terminus-xor-key-v2:braid-lattice"
-
-for name in ("func", "func2", "func3", "func4", "func5"):
-    blob = Path(f"/app/{name}.serialized").read_text().strip()
-    packed = zlib.decompress(base64.b64decode(blob))
-    raw = bytes(b ^ key[i % len(key)] for i, b in enumerate(packed))
-    code = marshal.loads(raw)
-    Path(f"/app/_oracle_{name}.dis").write_text(dis.Bytecode(code).dis())
-    fn = types.FunctionType(code, {})
-    samples = ["", "abc", "hello world", "unicode-lambda", "0123456789"]
-    Path(f"/app/_oracle_{name}.samples").write_text(
-        "\n".join(f"{sample!r} -> {fn(sample)!r}" for sample in samples)
-    )
-PY
-
 cat > /app/decompiled.py <<'PY'
 def func(s: str) -> str:
     data = s.encode("utf-8", errors="strict")

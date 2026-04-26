@@ -17,6 +17,35 @@ PAYLOADS = {name: Path(f"/app/{name}.serialized") for name in NAMES}
 DECOMPILED = Path("/app/decompiled.py")
 KEY = b"terminus-xor-key-v2:braid-lattice"
 
+# No hand-written solution should need large binary blobs or code-object field access.
+_MAX_BYTES_LITERAL_LEN = 64
+
+_CODE_OBJECT_FIELD_ATTRS = frozenset(
+    {
+        "co_argcount",
+        "co_cellvars",
+        "co_code",
+        "co_consts",
+        "co_exceptiontable",
+        "co_filename",
+        "co_firstlineno",
+        "co_flags",
+        "co_freevars",
+        "co_kwonlyargcount",
+        "co_lines",
+        "co_linetable",
+        "co_lnotab",
+        "co_name",
+        "co_names",
+        "co_nlocals",
+        "co_posonlyargcount",
+        "co_qualname",
+        "co_stacksize",
+        "co_varnames",
+    }
+)
+_FORBIDDEN_CODE_LIKE_ATTRS = frozenset({"__code__", "func_code", "f_code"})
+
 
 def _load_decompiled_module():
     """Import /app/decompiled.py directly without depending on pytest's cwd."""
@@ -68,7 +97,7 @@ def test_required_functions_are_exported():
 
 
 def test_no_payload_embedding_or_runtime_bytecode_loading():
-    """Reject solutions that embed serialized payloads or decode bytecode at runtime."""
+    """Reject payloads, bytecode loaders, type()-based code reconstruction, and risky calls."""
     src = DECOMPILED.read_text(encoding="utf-8", errors="strict")
     assert max((len(line) for line in src.splitlines()), default=0) <= 320, (
         "decompiled.py contains an unusually long line; payload embedding is not allowed"
@@ -77,10 +106,14 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
     tree = ast.parse(src, filename="/app/decompiled.py")
     forbidden_imports = {
         "base64",
+        "binascii",
         "builtins",
+        "codecs",
+        "ctypes",
         "dis",
         "importlib",
         "inspect",
+        "io",
         "marshal",
         "os",
         "pathlib",
@@ -92,6 +125,7 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
         "zlib",
     }
     forbidden_calls = {
+        "type",
         "__import__",
         "compile",
         "eval",
@@ -103,6 +137,8 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
         "open",
         "vars",
     }
+    # Also block attribute-style calls like bytes.fromhex(...) that evade ast.Name checks.
+    forbidden_call_attrs = forbidden_calls | {"fromhex", "from_bytes"}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -110,10 +146,26 @@ def test_no_payload_embedding_or_runtime_bytecode_loading():
                 assert alias.name.split(".")[0] not in forbidden_imports
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden_imports
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            assert node.func.id not in forbidden_calls, (
-                f"Forbidden call in decompiled.py: {node.func.id}()"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            assert len(node.value) <= _MAX_BYTES_LITERAL_LEN, (
+                "decompiled.py embeds an oversized bytes literal; "
+                "paste-the-bytecode style solutions are not allowed"
             )
+        elif isinstance(node, ast.Attribute) and isinstance(node.attr, str):
+            if node.attr in _CODE_OBJECT_FIELD_ATTRS or node.attr in _FORBIDDEN_CODE_LIKE_ATTRS:
+                raise AssertionError(
+                    "decompiled.py must not introspect or rebuild code objects "
+                    f"(forbidden attribute access: {node.attr!r})"
+                )
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, (
+                    f"Forbidden call in decompiled.py: {node.func.id}()"
+                )
+            elif isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in forbidden_call_attrs, (
+                    f"Forbidden call in decompiled.py: ...{node.func.attr}(...)"
+                )
 
     for name in NAMES:
         assert f"{name}.serialized" not in src
